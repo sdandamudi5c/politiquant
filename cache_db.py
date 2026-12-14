@@ -40,8 +40,17 @@ def _conn() -> sqlite3.Connection:
     global _INITIALISED
     if not hasattr(_local, "conn") or _local.conn is None:
         c = sqlite3.connect(_DB_FILE, check_same_thread=False, timeout=10)
-        # WAL mode: readers don't block writers and vice-versa
-        c.execute("PRAGMA journal_mode=WAL")
+        c.execute("PRAGMA busy_timeout=10000")
+        # WAL mode: readers don't block writers and vice-versa. Setting it takes a
+        # brief exclusive lock that ignores the busy timeout, so only switch when
+        # it is not already WAL — otherwise a connection opened during a scan
+        # fails with "database is locked".
+        try:
+            current = (c.execute("PRAGMA journal_mode").fetchone() or [""])[0]
+            if str(current).lower() != "wal":
+                c.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.OperationalError:
+            pass
         c.execute("PRAGMA synchronous=NORMAL")
         c.execute("PRAGMA cache_size=-8000")   # 8 MB page cache
         _local.conn = c
