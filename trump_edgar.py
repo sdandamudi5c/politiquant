@@ -159,7 +159,11 @@ def fetch_djt_stake() -> dict:
                                     "shares_owned": shares_owned,
                                     "date":         f["date"],
                                     "filer":        "Donald J. Trump",
-                                    "url":          xml_url,
+                                    # Link to the human-readable filing page.
+                                    # xml_url is the raw primary_doc.xml we parse —
+                                    # opening it in a browser just shows XML.
+                                    "url":          idx_url,
+                                    "xml_url":      xml_url,
                                     "accession":    acc,
                                     "issuer":       "Trump Media & Technology Group Corp. (DJT)",
                                 }
@@ -252,6 +256,8 @@ def fetch_djt_insider_transactions(limit: int = 20) -> list[dict]:
                                 "code":      code,          # P=purchase, S=sale, A=award, F=forfeiture
                                 "security":  sec_title or "Common Stock",
                                 "accession": acc,
+                                # Readable filing page, not the raw XML we parsed
+                                "url":       idx_url,
                             })
                         break
             except Exception:

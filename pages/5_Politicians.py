@@ -559,6 +559,26 @@ chamber = df["chamber"].iloc[0] if "chamber" in df.columns else "N/A"
 state   = df["state"].iloc[0]   if "state"   in df.columns else "N/A"
 
 
+# ── Committee seats (public record; see committees.py) ─────────────────────────
+try:
+    from committees import get_lookup as _cmt_lookup, get_committees as _cmt_for
+    _seats = _cmt_for(selected, _cmt_lookup())
+except Exception:
+    _seats = []
+
+if _seats:
+    _chips = "".join(
+        f"<span style='background:#2a2a3e; color:#cfd3dc; border:1px solid #3a3a52;"
+        f" border-radius:5px; padding:2px 8px; font-size:0.78rem; margin:2px 4px 2px 0;"
+        f" display:inline-block;'>{c['short']}"
+        + (f" · {c['title']}" if c.get('title') else "") + "</span>"
+        for c in _seats)
+    _committee_html = (
+        "<div style='margin-top:10px; font-size:0.78rem; color:#888;'>🏛️ Committees</div>"
+        f"<div style='margin-top:4px;'>{_chips}</div>")
+else:
+    _committee_html = ""
+
 # ── Profile header ─────────────────────────────────────────────────────────────
 col_head, col_stats = st.columns([2, 3])
 
@@ -578,6 +598,7 @@ with col_head:
     <div style='margin-top:10px; font-size:0.85rem; color:#aaa; line-height:1.7;'>
         🏛️ {chamber}&nbsp;&nbsp;|&nbsp;&nbsp;📍 {state}
     </div>
+    {_committee_html}
 </div>
 """, unsafe_allow_html=True)
 
@@ -821,6 +842,52 @@ with tab3:
     st.dataframe(yr_agg, hide_index=True, use_container_width=True)
 
 st.divider()
+
+
+# ── Committee / sector overlap ─────────────────────────────────────────────────
+if _seats:
+    st.subheader("🏛️ Trades in Sectors This Committee Oversees")
+    from committees import OVERLAP_CAVEAT as _CAVEAT, find_overlap as _find_overlap
+    st.caption(_CAVEAT)
+
+    _ov_tickers = [t for t in purchases["ticker"].unique() if t not in ("N/A", "--", "")][:40]
+    if st.button("Check overlaps", key="cmt_overlap"):
+        import cache_db as _cdb
+        import yfinance as _yf
+        _rows, _prog = [], st.progress(0.0)
+        for _i, _tk in enumerate(_ov_tickers):
+            _hit = _cdb.get("ticker_sector", _tk)
+            if not _hit:
+                try:
+                    _info = _yf.Ticker(_tk).info or {}
+                    _hit = {"sector": _info.get("sector"), "industry": _info.get("industry")}
+                    _cdb.set("ticker_sector", _tk, _hit)
+                except Exception:
+                    _hit = {}
+            _ov = _find_overlap(selected, _hit.get("sector"), _hit.get("industry"))
+            if _ov:
+                _last = purchases[purchases["ticker"] == _tk]["transaction_date"].max()
+                _rows.append({
+                    "Ticker": _tk,
+                    "Sector": _hit.get("sector") or "—",
+                    "Committee": ", ".join(sorted({o["short"] for o in _ov})),
+                    "Matched on": _ov[0]["matched_on"],
+                    "Last purchase": _last.strftime("%b %d, %Y") if pd.notna(_last) else "—",
+                })
+            _prog.progress((_i + 1) / max(len(_ov_tickers), 1))
+        _prog.empty()
+        st.session_state[f"_ov_{selected}"] = _rows
+
+    _cached_rows = st.session_state.get(f"_ov_{selected}")
+    if _cached_rows is not None:
+        if _cached_rows:
+            st.dataframe(pd.DataFrame(_cached_rows), use_container_width=True, hide_index=True)
+            st.info(f"{len(_cached_rows)} of {len(_ov_tickers)} purchased stocks sit in a sector "
+                    "one of their committees covers.")
+        else:
+            st.success("No purchases fall in a sector their committees oversee.")
+
+    st.divider()
 
 
 # ── Growth score cross-reference ───────────────────────────────────────────────

@@ -21,9 +21,10 @@ from datetime import datetime, timedelta
 
 import numpy as np
 
+import store as _store
 from scorer import FACTOR_NAMES
 
-HISTORY_FILE  = os.path.join(os.path.dirname(__file__), "score_history.json")
+HISTORY_FILE  = os.path.join(os.path.dirname(__file__), "score_history.json")  # legacy, migrated once
 MODEL_FILE    = os.path.join(os.path.dirname(__file__), "ml_model.pkl")
 OUTCOME_DAYS  = 30   # days after scoring to measure actual return
 MIN_TRAIN     = 20   # minimum outcomes before model activates
@@ -32,40 +33,17 @@ RIDGE_LAMBDA  = 2.0  # kept for fallback only
 
 # ── Persistence ───────────────────────────────────────────────────────────────
 
-_cache: dict = {}          # in-memory cache — invalidated on every _save()
-_cache_mtime: float = -1   # file mtime when cache was last loaded
+# Storage moved from score_history.json to SQLite (store.py). The old file
+# rewrote every record on every save (~7 MB per full-market scan, growing
+# ~1.7 GB/year); writes are now row-level and atomic.
+#
+# _load() stays as a read-only compatibility shim so the analysis helpers below
+# keep working on the same {"records": [...], "model": {...}} shape.
 
 
 def _load() -> dict:
-    global _cache, _cache_mtime
-    try:
-        mtime = os.path.getmtime(HISTORY_FILE) if os.path.exists(HISTORY_FILE) else -1
-    except OSError:
-        mtime = -1
-    if _cache and mtime == _cache_mtime:
-        return _cache          # file unchanged — return cached copy
-    if os.path.exists(HISTORY_FILE):
-        try:
-            with open(HISTORY_FILE) as f:
-                _cache = json.load(f)
-            _cache_mtime = mtime
-            return _cache
-        except Exception:
-            pass
-    _cache = {"version": 1, "records": [], "model": None}
-    _cache_mtime = -1
-    return _cache
-
-
-def _save(data: dict):
-    global _cache, _cache_mtime
-    with open(HISTORY_FILE, "w") as f:
-        json.dump(data, f, indent=2)
-    _cache = data
-    try:
-        _cache_mtime = os.path.getmtime(HISTORY_FILE)
-    except OSError:
-        _cache_mtime = -1
+    _store.migrate_json()      # imports the old JSON once, then renames it
+    return {"version": 2, "records": _store.load_records(), "model": _store.get_model()}
 
 
 # ── Writing scores ────────────────────────────────────────────────────────────
@@ -77,19 +55,18 @@ def save_scores(scored_stocks: "list[dict]"):
       factor_pts: dict mapping FACTOR_NAMES → point contribution (from score_stock_detailed)
     Skips tickers already recorded today to avoid duplicates.
     """
-    data  = _load()
+    _store.migrate_json()
     today = datetime.today().strftime("%Y-%m-%d")
 
-    today_tickers = {
-        r["ticker"] for r in data["records"] if r["scored_date"] == today
-    }
+    today_tickers = _store.tickers_scored_on(today)
 
-    added = 0
+    new_records = []
     for stock in scored_stocks:
         ticker = stock.get("ticker", "")
         if not ticker or ticker in today_tickers:
             continue
-        data["records"].append({
+        today_tickers.add(ticker)          # guard against duplicates in one batch
+        new_records.append({
             "id":               str(uuid.uuid4())[:8],
             "scored_date":      today,
             "ticker":           ticker,
@@ -100,11 +77,8 @@ def save_scores(scored_stocks: "list[dict]"):
             "price_at_outcome": None,
             "actual_return_pct": None,
         })
-        added += 1
 
-    if added:
-        _save(data)
-    return added
+    return _store.insert_records(new_records)
 
 
 # ── Resolving outcomes ────────────────────────────────────────────────────────
@@ -143,14 +117,10 @@ def update_outcomes() -> int:
     except ImportError:
         return 0
 
-    data    = _load()
-    today   = datetime.today()
-    pending = [
-        r for r in data["records"]
-        if r["actual_return_pct"] is None
-        and r["price_at_score"] is not None
-        and (today - datetime.strptime(r["scored_date"], "%Y-%m-%d")).days >= OUTCOME_DAYS
-    ]
+    _store.migrate_json()
+    today  = datetime.today()
+    cutoff = (today - timedelta(days=OUTCOME_DAYS)).strftime("%Y-%m-%d")
+    pending = _store.pending_outcomes(cutoff)
 
     if not pending:
         return 0
@@ -163,16 +133,13 @@ def update_outcomes() -> int:
         if p is None:
             continue
         ret = (p - r["price_at_score"]) / r["price_at_score"] * 100
-        r["outcome_date"]      = target_dt.strftime("%Y-%m-%d")  # fixed day-30 date
-        r["price_at_outcome"]  = round(p, 4)
-        r["actual_return_pct"] = round(ret, 4)
+        _store.update_outcome(r["id"], target_dt.strftime("%Y-%m-%d"),
+                              round(p, 4), round(ret, 4))
         updated += 1
 
     if updated:
-        _save(data)
         # Retrain whenever we get new outcomes
-        completed = sum(1 for r in data["records"] if r["actual_return_pct"] is not None)
-        if completed >= MIN_TRAIN:
+        if _store.count_records(completed_only=True) >= MIN_TRAIN:
             train_model()
 
     return updated
@@ -191,11 +158,8 @@ def train_model() -> "dict | None":
       - Winsorisation: extreme outliers (±50%) capped to prevent distortion
       - Saved as ml_model.pkl for fast loading at prediction time
     """
-    data      = _load()
-    completed = [
-        r for r in data["records"]
-        if r["actual_return_pct"] is not None and r.get("factor_pts")
-    ]
+    _store.migrate_json()
+    completed = [r for r in _store.completed_records() if r.get("factor_pts")]
 
     if len(completed) < MIN_TRAIN:
         return None
@@ -240,7 +204,9 @@ def train_model() -> "dict | None":
                 verbosity        = 0,
             )
             _engine_name = "xgboost"
-        except ImportError:
+        except Exception:
+            # ImportError if not installed; XGBoostError if its native lib
+            # (libomp on macOS: `brew install libomp`) is missing.
             from sklearn.ensemble import RandomForestRegressor
             model_obj = RandomForestRegressor(
                 n_estimators     = 300,
@@ -326,8 +292,14 @@ def train_model() -> "dict | None":
             "tier_stats":   tier_stats,
         }
 
-    data["model"] = model
-    _save(data)
+    # Record how much of the training set is backfilled. Backfill applies TODAY'S
+    # fundamentals to PAST price windows, so those rows carry lookahead bias and
+    # the fit looks better than real out-of-sample performance. Never present a
+    # backfill-heavy R² as predictive accuracy.
+    n_backfilled = sum(1 for r in completed if r.get("backfilled"))
+    model["n_backfilled"] = n_backfilled
+    model["backfill_share"] = round(n_backfilled / len(completed), 3) if completed else 0.0
+    _store.set_model(model)
     return model
 
 
@@ -373,8 +345,9 @@ def predict_return(factor_pts: dict) -> "tuple[float, float, int, float] | None"
 
     Uses Gradient Boosting (sklearn) if available, falls back to Ridge.
     """
-    data  = _load()
-    model = data.get("model")
+    # Model only — never load every record here: this runs once per scored
+    # stock (thousands per full-market scan).
+    model = _store.get_model()
     if not model or model["n_training"] < MIN_TRAIN:
         return None
 
@@ -439,12 +412,13 @@ def backfill_history(tickers: list, months_back: int = 12,
     from fundamentals import fetch_fundamentals
     from scorer import score_stock_detailed
 
-    data  = _load()
+    _store.migrate_json()
     today = datetime.today()
     added = 0
+    new_records: list[dict] = []
 
     existing_keys = {
-        (r["ticker"], r["scored_date"]) for r in data["records"]
+        (r["ticker"], r["scored_date"]) for r in _store.load_records()
     }
 
     total_steps = len(tickers) * (months_back * 4)  # approx weekly steps
@@ -555,17 +529,16 @@ def backfill_history(tickers: list, months_back: int = 12,
                     "actual_return_pct": round(actual_return, 4),
                     "backfilled":       True,
                 }
-                data["records"].append(record)
+                new_records.append(record)
                 existing_keys.add((ticker, score_str))
                 added += 1
 
         except Exception:
             continue
 
-    if added:
-        _save(data)
-        completed = sum(1 for r in data["records"] if r["actual_return_pct"] is not None)
-        if completed >= MIN_TRAIN:
+    if new_records:
+        added = _store.insert_records(new_records)
+        if _store.count_records(completed_only=True) >= MIN_TRAIN:
             train_model()
 
     return added

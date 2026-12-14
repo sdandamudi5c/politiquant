@@ -72,6 +72,57 @@ def _pct_change(old: float, new: float) -> float | None:
     return (new - old) / abs(old) * 100
 
 
+# ── Rate-limit detection and circuit breaker ──────────────────────────────────
+# Yahoo throttles an IP after a few thousand requests. Hammering it while
+# throttled extends the ban and wastes hours, so after enough consecutive
+# rate-limit errors callers should stop and retry later.
+
+_RATE_LIMIT_STREAK = 0
+_RATE_LIMIT_LOCK = threading.Lock()
+# 5, not 25: a throttled t.info can take over a minute because yfinance retries
+# internally, so a higher threshold burns ~40 minutes before protecting anything.
+# Five consecutive rate-limit errors is already conclusive.
+RATE_LIMIT_TRIP = 5
+
+
+def is_rate_limit_error(exc: Exception) -> bool:
+    """True for yfinance's YFRateLimitError and any HTTP 429 lookalike."""
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return ("ratelimit" in name
+            or "too many requests" in text
+            or "rate limited" in text
+            or "429" in text)
+
+
+def _note_rate_limit() -> None:
+    global _RATE_LIMIT_STREAK
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_STREAK += 1
+
+
+def _note_success() -> None:
+    global _RATE_LIMIT_STREAK
+    if _RATE_LIMIT_STREAK:
+        with _RATE_LIMIT_LOCK:
+            _RATE_LIMIT_STREAK = 0
+
+
+def rate_limit_streak() -> int:
+    return _RATE_LIMIT_STREAK
+
+
+def is_rate_limited() -> bool:
+    """True once enough consecutive fetches have been throttled to stop a scan."""
+    return _RATE_LIMIT_STREAK >= RATE_LIMIT_TRIP
+
+
+def reset_rate_limit() -> None:
+    global _RATE_LIMIT_STREAK
+    with _RATE_LIMIT_LOCK:
+        _RATE_LIMIT_STREAK = 0
+
+
 def fetch_fundamentals(ticker: str, use_finnhub: bool = True) -> dict:
     """
     Fetch fundamental metrics for a single ticker.
@@ -184,10 +235,21 @@ def fetch_fundamentals(ticker: str, use_finnhub: bool = True) -> dict:
 
         # ── Fetch t.info with its own try/except so a rate-limit error doesn't
         #    abort the entire function (Finnhub + parallel fetches can still run).
+        #    BUT the failure must be recorded: silently returning an empty dict
+        #    used to produce a priceless record with error=None that then got
+        #    cached for 24h, so callers saw a "valid" stock with no data and
+        #    skipped it without counting it. See note_rate_limit() below.
         try:
             info = t.info or {}
-        except Exception:
+            if info:
+                _note_success()
+        except Exception as _info_err:
             info = {}
+            if is_rate_limit_error(_info_err):
+                result["error"] = "rate_limited"
+                _note_rate_limit()
+            else:
+                result["error"] = str(_info_err)
 
         result["company_name"]  = info.get("longName") or info.get("shortName") or ticker
         result["sector"]        = info.get("sector")
@@ -827,7 +889,10 @@ def fetch_fundamentals(ticker: str, use_finnhub: bool = True) -> dict:
     except Exception:
         pass
 
-    _save_cache(ticker, result)
+    # Never cache a failure as if it were data: a rate-limited fetch has no
+    # price, and caching it would hide the real values for the next 24 hours.
+    if result.get("current_price") is not None or not result.get("error"):
+        _save_cache(ticker, result)
     return result
 
 

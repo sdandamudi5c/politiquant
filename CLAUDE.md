@@ -15,10 +15,12 @@ Every data source used must be completely free:
 - ❌ Finnhub `/stock/price-target` — returns 403 on free tier, do NOT call it
 
 ## Git safety rules — READ BEFORE EVERY COMMIT
-- **NEVER** `git add .` or `git add -A` from the home directory (`~/`)
-  - The git repo root is `~/` (not just the project folder)
-  - This would scoop up SSH keys, passport scans, and personal documents
-  - Always add files by explicit path: `git add Documents/Claude/stocks_dub/file.py`
+- The repo root is now the project folder itself (`~/politiquant`), NOT the home
+  directory. The old warning about `~/` being the repo root no longer applies —
+  the project moved out of `~/Documents` so the launchd job could reach it.
+- Still add files by explicit path rather than `git add -A`, so generated output
+  (`video_kits/`, `*.db`, `ml_model.pkl`, `study_13f_results.json`, `.state/`)
+  cannot slip in if `.gitignore` is ever wrong.
 - Files that must **never** be committed:
   - `api_keys.json` — Finnhub + FRED API keys
   - `email_config.json` — Gmail sender credentials
@@ -36,7 +38,10 @@ pages/
   4_My_Portfolio.py         ← Personal portfolio tracker
   5_Politicians.py          ← Congressional trade browser
   6_Watchlist.py            ← Pinned stocks — score on demand in ~30s
+  7_Trump_Portfolio.py      ← Trump family holdings + news mentions
+  8_Video_Kit.py            ← Weekly YouTube kit (script, Shorts, titles, charts) via video_kit.py
 watchlist.json              ← Persisted watchlist tickers (gitignored)
+video_kits/                 ← Generated YouTube kits (gitignored)
 ```
 
 ## Key source files
@@ -52,6 +57,8 @@ watchlist.json              ← Persisted watchlist tickers (gitignored)
 | `scraper.py` | Loads `cached_trades.json` (congressional trade data) |
 | `daily_job.py` | Headless daily scorer — run via cron or manually |
 | `macro_data.py` | FRED macro indicators (yield curve, CPI, fed funds) |
+| `committees.py` | Committee membership + trade/sector overlap (congress-legislators, 7d cache) |
+| `video_kit.py` | Weekly YouTube kit builder — script, Shorts, titles, charts, data.json |
 
 ## Architecture — fetch_fundamentals() flow
 1. Check SQLite cache (24h TTL, `CACHE_VERSION=10` — bump version when adding new fields)
@@ -122,6 +129,81 @@ Falls back to yfinance `analyst_rating` string when `fh_rec_total < 3`.
 - `emailer.py` + `send_daily_report.py` — PDF report generation + SMTP send
 - Cron-based daily schedule set via the Growth Report UI
 
+## Superinvestor 13F (superinvestors.py)
+SEC EDGAR, never Dataroma: their aggregation is their product, the filings are not.
+Declare a User-Agent and stay under 10 req/s (a lock serialises calls).
+
+CUSIP→ticker has no free table, so issuer names are matched against SEC's
+`company_tickers.json`. Three rules, in order: exact normalised name, equal word
+SET (filings and SEC disagree on order), then ≥0.75 token overlap with a UNIQUE
+winner. **Never return a best guess** — a wrong ticker is a factual error in a
+published video. Add abbreviations to `_ABBREV` rather than loosening the cutoff.
+
+Aggregate per manager before counting: a fund files share classes and internal
+managers as separate rows, which counted Buffett twice. Filter ETFs with
+`is_fund_product()` — iShares/SPDR otherwise dominate the "most bought" list.
+
+Cached 7 days (13F is quarterly). Tests stub every SEC call; the Video Kit's
+`smart_money` loader is stubbed in tests too, or the suite would hit the network.
+
+## Video rendering (render_video.py)
+`build_narration(data)` writes the spoken track from `data.json`. **Never narrate
+script.md**: it holds creator notes and blanks meant for a human editor.
+Dependencies are OS-level only: `say` (macOS) and ffmpeg.
+
+This ffmpeg build has no `drawtext` or `subtitles` filter (no libass/freetype), so
+all on-screen text is drawn into the slide PNGs with matplotlib. An `.srt` is
+written alongside for YouTube rather than burned in.
+
+Charts take `progress` (0–1) for the reveal; `progress=1.0` is the full chart, so
+every other caller and test is unaffected. `render_segment_frames()` renders only the
+reveal frame by frame and then holds the last frame — rendering all 30fps would turn
+a 23-second job into minutes.
+
+`_fit()` wraps AND shrinks headline text: a fixed font size ran a long centred title
+off both edges of the frame. Title slides also re-space themselves when the title wraps.
+
+`_wrap()` must preserve existing newlines — it once re-flowed the earnings list
+into one run-on line.
+
+## Scheduling (macOS)
+`setup_schedule.sh` installs `nightly.sh` as a LaunchAgent (`com.politiquant.nightly`).
+Use launchd, never cron: cron drops runs that fall during sleep; launchd catches up on wake.
+
+**Location constraint:** the project must stay out of `~/Documents`, `~/Desktop` and
+`~/Downloads`. macOS TCC denies background agents access to those folders — the job dies
+with `Operation not permitted` before it runs, with no permission prompt. Verified by test;
+this is why the project lives at `~/politiquant`. Moving it back will silently break the
+nightly job.
+
+The venv stores absolute paths in `pyvenv.cfg` and in every `venv/bin/*` shebang, so moving
+the project means rewriting those (or recreating the venv).
+
+## Storage layout (two SQLite files — do not merge them)
+| File | Module | Holds | Rebuildable? |
+|------|--------|-------|--------------|
+| `cache.db` | `cache_db.py` | Throwaway caches (fundamentals, sentiment, sector, party, committees) | Yes — safe to delete |
+| `politiquant.db` | `store.py` | **Durable**: congressional trades + ML score history + trained model | Trades yes (~6 min rescan); **score history NO** |
+
+Keep them separate: `cache.db` is the file people delete to "clear the cache", and
+score history is months of accumulated training data that cannot be re-fetched.
+
+JSON is still used for small config only (`watchlist.json`, `portfolio.json`,
+`trump_holdings.json`, `.job_*.json`, the two filing-index caches).
+
+Migration: `store.migrate_json()` runs on first `load_cache()` / `_load()`, imports
+`cached_trades.json` + `score_history.json`, then renames them `*.migrated.bak`.
+It is idempotent and never overwrites a non-empty table.
+
+**Rules**
+1. New durable data goes in `store.py`, never in a JSON file — a full-market scan
+   writes ~7,000 rows/day, and whole-file rewrites do not scale (the old
+   `score_history.json` grew ~1.7 GB/year and was rewritten on every save).
+2. Always use absolute paths (`os.path.join(_DIR, ...)`). A relative path resolves
+   against the launch folder, which silently split the data in two.
+3. `predict_return()` must read only `store.get_model()` — it runs once per scored
+   stock, so loading every record there would mean thousands of full table scans.
+
 ## Cache strategy
 - Main cache: `cache.db` (SQLite, WAL mode) via `cache_db.py`
 - In-memory layer: `_MEM_CACHE` dict in `fundamentals.py` (per-process, no size cap currently)
@@ -139,6 +221,46 @@ tests/
   test_finnhub_client.py
 ```
 Run with: `python -m pytest tests/ -v`
+
+## Published-content guardrails (video_kit.py + committees.py)
+These exist because this output goes on YouTube, not just on screen:
+1. **Never** put signal labels (STRONG BUY/BUY/AVOID) or ML return predictions in a script,
+   Short, title, or description — `TestWordingGuardrails` fails the build if they appear.
+2. Every Congress section states the up-to-45-day disclosure delay.
+3. A committee/sector overlap is always paired with `committees.OVERLAP_CAVEAT`. Never phrase
+   an overlap as insider trading; `TestCommitteeAttachment.test_no_accusation_wording` enforces
+   that "insider" appears only inside the caveat itself.
+4. Be conservative in `COMMITTEE_SECTORS`. A loose mapping produces confident-sounding but
+   wrong claims in a published video; prefer a missed overlap to a false one.
+
+## Yahoo rate limiting (fundamentals.py)
+Yahoo throttles an IP after a few thousand `t.info` calls and yfinance raises
+`YFRateLimitError`. A full-market scan reliably trips it.
+
+Rules, learned from an incident that poisoned the cache for 24 hours:
+1. **Never cache a failed fetch.** A throttled call returns no price; caching it
+   makes every reader see a valid-looking stock with no data until the TTL expires.
+   `fetch_fundamentals` now writes to the cache only when there is a price or no error.
+2. **Record the failure.** A bare `except: info = {}` produced `price=None, error=None`,
+   which callers skipped silently while reporting "0 errors".
+3. **Stop early.** `is_rate_limited()` trips after `RATE_LIMIT_TRIP` (25) consecutive
+   rate-limit errors. Long scans must check it and break — continuing extends the ban.
+4. **Report skip reasons separately** (fetch error / no price / under MIN_PRICE).
+   A scan that silently drops 95% of its universe must say so.
+
+To recover after an incident, delete the priceless rows:
+`DELETE FROM cache WHERE namespace='fundamentals'` for entries with no `current_price`.
+
+## Backfilled training data (score_history.backfill_history)
+`backfill_history()` reconstructs resolved records from past price windows, which is
+how the model gets training data without waiting 30 days per batch. It applies
+**today's fundamentals to past dates**, so those rows carry lookahead bias.
+
+- `score_records.backfilled` marks them; `store.count_records(backfilled_only=True)` counts them.
+- `train_model()` writes `n_backfilled` and `backfill_share` into the model dict.
+- A backfill-heavy R² is NOT predictive accuracy. Never put it on screen as one,
+  and never let it into a Video Kit script (the wording guardrails already ban
+  ML predictions from published output).
 
 ## Common pitfalls to avoid
 1. **Never call `/stock/price-target`** — it's 403 on the free Finnhub plan

@@ -20,8 +20,13 @@ import defusedxml.ElementTree as ET
 import pdfplumber
 import requests
 
-CACHE_FILE = "cached_trades.json"
-INDEX_CACHE_FILE = "filing_index_cache.json"
+import store as _store
+
+_DIR = os.path.dirname(os.path.abspath(__file__))
+# Absolute: a relative path resolved against the launch folder, so running the
+# app from anywhere but the project root silently read/wrote a different file.
+CACHE_FILE = os.path.join(_DIR, "cached_trades.json")          # legacy, migrated once
+INDEX_CACHE_FILE = os.path.join(_DIR, "filing_index_cache.json")
 BASE_URL = "https://disclosures-clerk.house.gov"
 HEADERS = {"User-Agent": "political-disclosure-tracker/1.0 (public STOCK Act data)"}
 SCAN_YEARS = [2024, 2025, 2026]
@@ -222,28 +227,22 @@ def _fmt_date(date_str: str) -> str:
 # ── cache I/O ─────────────────────────────────────────────────────────────────
 
 def load_cache() -> list[dict]:
-    if not os.path.exists(CACHE_FILE):
-        return []
-    try:
-        with open(CACHE_FILE) as f:
-            data = json.load(f)
-        return data.get("trades", [])
-    except Exception:
-        return []
+    """All known trades, newest first. Backed by SQLite (see store.py)."""
+    _store.migrate_json()          # no-op once the old JSON has been imported
+    return _store.load_trades()
 
 
 def _save_cache(trades: list[dict]) -> None:
-    with open(CACHE_FILE, "w") as f:
-        json.dump({"fetched_at": datetime.utcnow().isoformat(), "trades": trades}, f, indent=2)
+    """Full rewrite — kept for callers that rebuild the whole set."""
+    _store.replace_all_trades(trades)
 
 
 def get_cache_age() -> str | None:
-    if not os.path.exists(CACHE_FILE):
-        return None
     try:
-        with open(CACHE_FILE) as f:
-            data = json.load(f)
-        fetched_at = datetime.fromisoformat(data["fetched_at"])
+        fetched = _store.trades_fetched_at()
+        if not fetched:
+            return None
+        fetched_at = datetime.fromisoformat(fetched)
         delta = datetime.utcnow() - fetched_at
         hours = int(delta.total_seconds() // 3600)
         minutes = int((delta.total_seconds() % 3600) // 60)
@@ -273,10 +272,7 @@ def run_scan(
     index_cache = _load_index_cache()
     processed_ids: set[str] = set(index_cache.get("processed_ids", []))
 
-    existing_trades = load_cache()
-    existing_by_id: dict[str, list[dict]] = {}
-    for t in existing_trades:
-        existing_by_id.setdefault(t.get("doc_id", ""), []).append(t)
+    _store.migrate_json()      # import the old JSON once, if it is still there
 
     all_warnings: list[str] = []
     new_trades: list[dict] = []
@@ -345,14 +341,12 @@ def run_scan(
     except Exception as e:
         all_warnings.append(f"Senate: skipped — {e}")
 
-    # ── Merge with cache (de-duplicate by doc_id) ──────────────────────────────
-    merged_ids = {t["doc_id"] for t in new_trades}
-    kept_old = [t for t in existing_trades if t.get("doc_id") not in merged_ids]
-    all_trades = kept_old + new_trades
-    all_trades.sort(key=lambda t: t.get("transaction_date", ""), reverse=True)
-
-    if all_trades:
-        _save_cache(all_trades)
+    # ── Merge into SQLite: replace only the filings just parsed ────────────────
+    # Previously this rebuilt the entire list in memory and rewrote the whole
+    # JSON file; now untouched filings are left alone in the database.
+    if new_trades:
+        _store.upsert_trades(new_trades)
+    all_trades = _store.load_trades()
 
     index_cache["processed_ids"] = list(processed_ids)
     index_cache["last_updated"] = datetime.utcnow().isoformat()

@@ -16,7 +16,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from fundamentals import fetch_fundamentals
+from fundamentals import fetch_fundamentals, is_rate_limited, rate_limit_streak
 from scorer import score_stock_detailed
 from score_history import update_outcomes, save_scores, train_model, get_stats
 from scraper import load_cache
@@ -69,28 +69,48 @@ def run():
         # Update sidebar job state so the UI shows real progress
         _js = JobState("growth_report")
         _js.start(total=len(tickers), meta={"universe_key": DAILY_UNIVERSE})
-        batch  = []
-        errors = 0
-        added  = 0
+        batch     = []
+        errors    = 0        # fetch failed outright
+        no_price  = 0        # fetched, but Yahoo returned no price (usually throttling)
+        too_cheap = 0        # real price, below MIN_PRICE
+        added     = 0
+        stopped_early = False
         try:
             for i, ticker in enumerate(tickers, 1):
                 try:
                     fund = fetch_fundamentals(ticker)
                     if fund.get("error") and not fund.get("current_price"):
                         errors += 1
-                        continue
-                    price = fund.get("current_price") or 0
-                    if price < MIN_PRICE:
-                        continue
-                    score, _, factor_pts = score_stock_detailed(fund, pol_buys_30d=0)
-                    batch.append({"ticker": ticker, "price": price, "score": score, "factor_pts": factor_pts})
+                    else:
+                        price = fund.get("current_price")
+                        if price is None:
+                            no_price += 1
+                        elif price < MIN_PRICE:
+                            too_cheap += 1
+                        else:
+                            score, _, factor_pts = score_stock_detailed(fund, pol_buys_30d=0)
+                            batch.append({"ticker": ticker, "price": price,
+                                          "score": score, "factor_pts": factor_pts})
                     if i % 20 == 0:
                         print(f"      {i}/{len(tickers)} done…")
                         _js.update(done=i, current=ticker)
-                except Exception as e:
+                    # Stop as soon as Yahoo is clearly throttling us: continuing
+                    # extends the ban and every further fetch returns nothing.
+                    if is_rate_limited():
+                        stopped_early = True
+                        print(f"      STOPPED at {i}/{len(tickers)} — Yahoo is rate-limiting "
+                              f"this machine ({rate_limit_streak()} failures in a row). "
+                              "Nothing is cached from those; re-run later.")
+                        break
+                except Exception:
                     errors += 1
             added = save_scores(batch)
-            print(f"      {added} new score(s) saved. {errors} error(s) skipped.")
+            print(f"      {added} new score(s) saved.")
+            print(f"      skipped: {errors} fetch error(s), {no_price} with no price "
+                  f"(Yahoo returned nothing), {too_cheap} under ${MIN_PRICE:.0f}.")
+            if no_price > len(tickers) // 4 and not stopped_early:
+                print("      WARNING: most stocks came back without a price — "
+                      "Yahoo is probably throttling. Today's history is incomplete.")
         finally:
             # Always mark the job done — even if save_scores() or something
             # else throws.  Without this, the sidebar shows "Running" forever.

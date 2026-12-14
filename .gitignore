@@ -31,6 +31,29 @@ portfolio.json
 cache.db
 cache.db-wal
 cache.db-shm
+# Durable SQLite store — trades + ML score history (see store.py).
+# Kept separate from cache.db so clearing caches never destroys training data.
+politiquant.db
+politiquant.db-wal
+politiquant.db-shm
+# Backups left behind by the one-time JSON -> SQLite migration
+*.migrated.bak
+
+# Trained ML model (binary, rebuilt by train_model())
+ml_model.pkl
+# Generated study output — reproducible with: python3 study_13f.py
+study_13f_results.json
+
+# ──────────────────────────────────────────────────────────────────────────────
+# SCHEDULER — logs and lock from the nightly launchd job
+# ──────────────────────────────────────────────────────────────────────────────
+nightly.log
+nightly.log.old
+launchd.out.log
+launchd.err.log
+daily_job.log
+.nightly.lock/
+.state/
 # Legacy JSON cache files (kept for backward compatibility during migration)
 fundamentals_cache.json
 cached_trades.json
@@ -59,3 +82,8 @@ trump_holdings.json
 # TEMP FILES — from atomic cache writes (should never persist, but just in case)
 # ──────────────────────────────────────────────────────────────────────────────
 *.tmp
+
+# ──────────────────────────────────────────────────────────────────────────────
+# GENERATED OUTPUT — weekly YouTube kits (pages/8_Video_Kit.py)
+# ──────────────────────────────────────────────────────────────────────────────
+video_kits/
